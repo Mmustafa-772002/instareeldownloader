@@ -123,13 +123,14 @@ async function deleteTemporaryFile(id) {
 
 // Periodically delete expired files.
 // Files currently being transferred are not deleted by this timer.
+
 const cleanupTimer = setInterval(() => {
     const now = Date.now();
 
     for (const [id, entry] of temporaryFiles.entries()) {
         if (
             now >= entry.expiresAt &&
-            !entry.downloading
+            (entry.activeTransfers || 0) === 0
         ) {
             deleteTemporaryFile(id);
         }
@@ -137,6 +138,7 @@ const cleanupTimer = setInterval(() => {
 }, 30 * 1000);
 
 cleanupTimer.unref();
+
 
 // ==========================================
 // HOME
@@ -258,19 +260,34 @@ app.post("/api/reels/download", (req, res) => {
         "video.%(ext)s"
     );
 
-    const args = [
-        "-m",
-        "yt_dlp",
-        "--no-warnings",
-        "--no-playlist",
-        "--format",
-        "best[ext=mp4]",
-        "--output",
-        outputTemplate,
-        "--print",
-        "after_move:filepath",
-        url
-    ];
+    
+const args = [
+    "-m",
+    "yt_dlp",
+    "--no-warnings",
+    "--no-playlist",
+
+    // Download video and audio separately when necessary.
+    "--format",
+    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
+
+    // Merge separate streams into one MP4.
+    "--merge-output-format",
+    "mp4",
+
+    // Ensure the final output is MP4.
+    "--remux-video",
+    "mp4",
+
+    "--output",
+    outputTemplate,
+
+    "--print",
+    "after_move:filepath",
+
+    url
+];
+
 
     console.log("Starting temporary Reel extraction:", id);
 
@@ -403,7 +420,8 @@ app.post("/api/reels/download", (req, res) => {
             filename: "instagram-reel.mp4",
             size: stats.size,
             expiresAt,
-            downloading: false
+            downloading: false,
+            activeTransfers: 0
         });
 
         const downloadUrl =
@@ -428,32 +446,27 @@ app.post("/api/reels/download", (req, res) => {
 // GET /api/reels/file/:id
 // ==========================================
 
+
 app.get("/api/reels/file/:id", (req, res) => {
 
     const id = req.params.id;
-
     const entry = temporaryFiles.get(id);
 
     if (!entry) {
         return res.status(404).json({
             success: false,
-            message: "Temporary video not found or already deleted. Please extract it again."
+            message: "Temporary video not found. Please extract again."
         });
     }
 
     if (Date.now() >= entry.expiresAt) {
-        deleteTemporaryFile(id);
+        if ((entry.activeTransfers || 0) === 0) {
+            deleteTemporaryFile(id);
+        }
 
         return res.status(410).json({
             success: false,
-            message: "This download link has expired. Please extract the Reel again."
-        });
-    }
-
-    if (entry.downloading) {
-        return res.status(409).json({
-            success: false,
-            message: "This temporary download is already in progress."
+            message: "Download link expired. Please extract again."
         });
     }
 
@@ -466,45 +479,101 @@ app.get("/api/reels/file/:id", (req, res) => {
         });
     }
 
-    entry.downloading = true;
+    const fileSize = entry.size;
+    const range = req.headers.range;
+
+    let start = 0;
+    let end = fileSize - 1;
+    let statusCode = 200;
+
+    if (range) {
+
+        const match = range.match(/bytes=(\d*)-(\d*)/);
+
+        if (!match) {
+            return res.status(416).end();
+        }
+
+        if (match[1] !== "") {
+            start = Number(match[1]);
+        }
+
+        if (match[2] !== "") {
+            end = Number(match[2]);
+        }
+
+        if (
+            start > end ||
+            start >= fileSize ||
+            end >= fileSize
+        ) {
+            return res.status(416).set({
+                "Content-Range": `bytes */${fileSize}`
+            }).end();
+        }
+
+        statusCode = 206;
+    }
+
+    const contentLength = end - start + 1;
+
+    res.status(statusCode);
 
     res.setHeader("Content-Type", "video/mp4");
+
     res.setHeader(
         "Content-Disposition",
-        'attachment; filename="instagram-reel.mp4"'
+        'inline; filename="instagram-reel.mp4"'
     );
-    res.setHeader("Content-Length", entry.size);
+
+    res.setHeader("Accept-Ranges", "bytes");
+
+    res.setHeader("Content-Length", contentLength);
+
     res.setHeader("Cache-Control", "no-store");
 
-    const stream = fs.createReadStream(entry.path);
+    if (statusCode === 206) {
+        res.setHeader(
+            "Content-Range",
+            `bytes ${start}-${end}/${fileSize}`
+        );
+    }
 
-    let completed = false;
+    entry.activeTransfers =
+        (entry.activeTransfers || 0) + 1;
 
-    // Delete the temporary file after the response is fully sent.
-    res.on("finish", () => {
-        completed = true;
-        deleteTemporaryFile(id);
-    });
+    let transferReleased = false;
 
-    // If the connection breaks, retain the file for a retry
-    // until its expiry time.
-    res.on("close", () => {
-        if (!completed) {
-            const currentEntry = temporaryFiles.get(id);
+    function releaseTransfer() {
 
-            if (currentEntry) {
-                currentEntry.downloading = false;
-            }
-        }
+        if (transferReleased) return;
+
+        transferReleased = true;
+
+        entry.activeTransfers = Math.max(
+            0,
+            (entry.activeTransfers || 0) - 1
+        );
+    }
+
+    res.on("finish", releaseTransfer);
+    res.on("close", releaseTransfer);
+
+    const stream = fs.createReadStream(entry.path, {
+        start,
+        end
     });
 
     stream.on("error", error => {
+
         console.error("Video stream error:", error.message);
+
+        releaseTransfer();
 
         if (!res.headersSent) {
             res.status(500).json({
                 success: false,
-                message: "Unable to read temporary video"
+                message: "Unable to read temporary video."
             });
         } else {
             res.destroy(error);
