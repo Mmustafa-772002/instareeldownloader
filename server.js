@@ -261,32 +261,31 @@ app.post("/api/reels/download", (req, res) => {
     );
 
     
+
 const args = [
     "-m",
     "yt_dlp",
     "--no-warnings",
     "--no-playlist",
 
-    // Download video and audio separately when necessary.
+    // Download video and audio, then merge them.
     "--format",
-    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
+    "bv*+ba/b",
 
-    // Merge separate streams into one MP4.
+    // Produce an MP4 output.
     "--merge-output-format",
-    "mp4",
-
-    // Ensure the final output is MP4.
-    "--remux-video",
     "mp4",
 
     "--output",
     outputTemplate,
 
+    // Return the final merged file path.
     "--print",
     "after_move:filepath",
 
     url
 ];
+
 
 
     console.log("Starting temporary Reel extraction:", id);
